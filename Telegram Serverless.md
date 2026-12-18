@@ -1,24 +1,25 @@
 ---
 name: "telegram-serverless"
-description: "Build, port, debug or deploy Telegram bots on Telegram Serverless (tgcloud): SDK db/api/fetch, schema and migrations, handlers, endpoints, Mini Apps, tgcloud CLI, measured sticker/custom-emoji limits."
+description: "Build, port, debug or deploy Telegram bots on Telegram Serverless (tgcloud): SDK db/api/fetch/tasks/kv, schema and migrations, handlers, endpoints, Mini Apps, interactive inline buttons, tgcloud CLI, measured sticker/custom-emoji limits."
 ---
 
 # Telegram Serverless (tgcloud)
 
 Use for any work on a bot that runs (or should run) on Telegram Serverless:
 writing/porting code, reviewing it, deploying with the `tgcloud` CLI, debugging.
-Reference version: `@tgcloud/cli` 0.2.0 (project layout with `tgcloud/` folder).
+Reference version: `@tgcloud/cli` 0.3.0 (project layout with `tgcloud/` folder).
 Official docs: https://core.telegram.org/bots/serverless. Inside a scaffolded
 project the authoritative copies are `AGENTS.md` and `docs/tgcloud-sdk.md` —
 if the user's project has newer versions, prefer them over this file.
 
-Reply to the user in their language (usually Russian).
+Reply to the user in their language (usually Russian). Use Moscow time for
+user-facing schedules unless specified otherwise.
 
 The platform is new and changes quickly. Treat this file as the baseline; when an answer
 depends on a detail that may have changed, say so and check the docs' "Recent changes".
 **Never invent APIs, limits, prices or features** — say "not documented" (or "measured"
-with the date, for §11–§13). Code runs **only on demand**: when an update of a handled
-type arrives or the Mini App calls an endpoint.
+with the date). Code runs **only on demand**: when an update of a handled
+type arrives, a scheduled task fires, or the Mini App calls an endpoint.
 
 ## 1. What the platform is
 
@@ -26,7 +27,7 @@ type arrives or the Mini App calls an endpoint.
   Telegram's infrastructure, next to the Bot API and a per-bot **SQLite** DB.
 - **JavaScript only.** No Python, no aiogram, no Pillow.
 - **No npm packages, no filesystem, no `node_modules`, no build step** at runtime.
-  Only `sdk` (+ `sdk/db`, `sdk/api`, `sdk/fetch`) and the project's own modules.
+  Only `sdk` (+ `sdk/db`, `sdk/api`, `sdk/fetch`, `sdk/tasks`, `sdk/cache`, `sdk/kv`) and the project's own modules.
   A pure-JS library can only be used by vendoring its source into `tgcloud/lib/`.
 - **No network** except the SDK's `fetch`.
 - Webhook is **managed by the platform**: subscribed update types = existing,
@@ -35,9 +36,8 @@ type arrives or the Mini App calls an endpoint.
   token: BotFather → bot → Serverless → CLI Access → Access token (it is NOT the
   bot token). When enabled, any old polling bot for the same token must be stopped.
 - **Not documented (assume unknown, design defensively):** per-invocation
-  wall-time/CPU/memory limits, cron/scheduled jobs, queues, background tasks,
-  `waitUntil`, retries of failed updates, whether module-level globals survive
-  between invocations. Only the DB is guaranteed persistent. Observed limits: §12.
+  wall-time/CPU/memory limits, whether module-level globals survive
+  between invocations. Only the DB and KV are guaranteed persistent. Observed limits: §12.
 - Documented limits: upload 50 MB/file (10 MB photo); `getFile` download 20 MB;
   `fetch` response total 30 MB; batch insert bounded by SQLite variable limit.
 - Production `console.*` output is **not viewable** (only in `npx tgcloud run` and
@@ -56,8 +56,9 @@ my-bot/
 │   │   ├── callback_query.js
 │   │   └── inline_query.js / chat_member.js / chat_join_request.js / …
 │   ├── endpoints/           one level only; Mini App backend, POST /api/<name>
+│   ├── tasks/               background workers (scheduled or enqueued)
 │   └── lib/                 shared modules, subfolders allowed
-├── tgcloud.jsonc            project config ("static" block for Mini App hosting)
+├── tgcloud.jsonc            project config ("static" + "schedules")
 ├── docs/tgcloud-sdk.md      SDK reference (local only)
 ├── AGENTS.md                rules for AI assistants (local only)
 ├── package.json             devDependency @tgcloud/cli
@@ -67,7 +68,7 @@ my-bot/
 Module name = path inside `tgcloud/` without `.js` (`handlers/message`, `lib/cart`).
 A full `push` mirrors the folder, **including deletions**; a targeted `push <files>` never
 deletes others. A `.js` file in `tgcloud/` outside these locations is flagged and not deployed.
-Endpoint names: letters, digits, `_`, not starting with a digit.
+Endpoint and task names: letters, digits, `_`, not starting with a digit.
 
 ## 3. Module rules that bite
 
@@ -75,7 +76,8 @@ Endpoint names: letters, digits, `_`, not starting with a digit.
   `'../schema'` fails. Nothing outside `tgcloud/` is reachable.
 - SDK imports by name:
   ```js
-  import { db, api, fetch, InputFile, FormData, BotApiError, EndpointError } from 'sdk'
+  import { db, api, fetch, tasks, cache, kv, InputFile, FormData,
+           BotApiError, EndpointError, TaskError, CacheError, KvError } from 'sdk'
   import { table, integer, text, json, eq, and, sql } from 'sdk/db'
   ```
 - **Handler**: `export default async function (payload, ctx)`. `payload` is the
@@ -86,14 +88,14 @@ Endpoint names: letters, digits, `_`, not starting with a digit.
   (object); `ctx.initData` = verified Mini App init data (`ctx.initData.user` is the
   caller; there is no `ctx.user`). Return value → `{ ok: true, result }`.
   Refuse with `throw new EndpointError('text', { code: 'X' })` → 400; any other
-  exception → generic 500 (message only in logs). Invalid init data → 401, code never runs.
-  On the client a generic failure arrives as `{ type: <not ENDPOINT_ERROR>, message:
-  'Unexpected response from endpoint <name> (HTTP 500)' }` — wrap endpoints (§12).
+  exception → generic 500. Invalid init data → 401, code never runs.
+- **Task**: `export default async function (input, ctx)`. No authenticated user.
+  `ctx.task` contains name, schedule info, etc. Return value is ignored.
 - Secrets/config: no env-var mechanism is documented. Bot token is handled by the
   platform (`api` is pre-authenticated). Get the bot username via `api.getMe()`.
-  Non-secret config → `lib/config.js`; runtime-editable config → a DB table.
+  Non-secret config → `lib/config.js`; runtime-editable config → a DB table or `kv`.
 - `atob`/`btoa`/`Buffer`/`CompressionStream` are not documented in the runtime: feature-
-  detect (`typeof globalThis.btoa === 'function'`) and keep a pure-JS fallback.
+  detect and keep a pure-JS fallback.
 
 ## 4. Database (`db`)
 
@@ -189,7 +191,7 @@ await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Done' })
   snake_case; result is unwrapped (no `.ok/.result`).
 - Failure throws `BotApiError` with `.code` (400/403/429/5xx…), `.description`
   (e.g. `"Bad Request: STICKERSET_INVALID"`), `.method`, `.parameters`
-  (`retry_after`, `migrate_to_chat_id`). Inspect `.code`/`.description`; rethrow the rest.
+  (`retry_after`, `migrate_to_chat_id`). Inspect `.code` / `.description`; rethrow the rest.
   **5xx happen** (seen: `getStickerSet: 502 Bad Gateway`) — treat `code >= 500` as transient,
   and as "outcome unknown" for writes (reconcile before retrying, §10a).
 - **Files up**: `new InputFile(bytes, 'name.ext', { type })` anywhere in params, at any
@@ -200,7 +202,49 @@ await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Done' })
 - Prefer re-sending an existing `file_id` over download+upload (e.g. `InputSticker.sticker`
   accepts a `file_id` string).
 
-## 6. HTTP (`fetch`) and logging
+## 6. Interactive commands — buttons first
+
+When a slash command needs user input, present choices as **Telegram inline keyboards**.
+
+Text input is only a fallback for free-form values. Always provide `/cancel`.
+
+| Command example | Buttons |
+|-----------------|---------|
+| `/watch` | Popular values + «✏️ Ввести своё» |
+| `/interval` | Preset numbers (5/15/30/60/120) + «✏️ Свой» |
+| `/unwatch` | One button per existing item (`unwatch:ID`) |
+| `/stop` | «✅ Да» / «❌ Нет» |
+| `/status`, `/log` | «🔄 Обновить» |
+
+Rules:
+- Add `handlers/callback_query.js` and answer every callback immediately (`answerCallbackQuery`).
+- Keep `callback_data` ≤ 64 bytes (short prefixes + IDs).
+- Only the «custom» button starts a `kv` dialog that waits for the next text message.
+- New slash command always clears the previous dialog (`kv.delete`).
+- `/cancel` is always available and clears the dialog.
+- Private chats only unless the design explicitly handles groups.
+- Escape any user text that is echoed back.
+
+```js
+function btn(text, data) {
+  return { text, callback_data: data }
+}
+
+await api.sendMessage({
+  chat_id,
+  text: 'Выберите интервал:',
+  reply_markup: {
+    inline_keyboard: [
+      [btn('15 мин', 'interval:15'), btn('30 мин', 'interval:30')],
+      [btn('✏️ Свой', 'interval:custom')],
+    ],
+  },
+})
+```
+
+Dialog state for the rare text fallback lives in `kv` with TTL 300–600 s. Durable data stays in SQLite.
+
+## 7. HTTP (`fetch`) and logging
 
 - `const res = await fetch(url, { method, headers, body })`; `res.ok/status/statusText/url/headers`,
   `await res.json()` / `res.text()` / `for await (const c of res.body)`. Body readable once.
@@ -210,7 +254,7 @@ await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Done' })
 - `console.log/info/warn/error` — shown in `npx tgcloud run` output, tagged `[file:line]`;
   NOT visible for production traffic → log to a DB table as well (§12).
 
-## 7. Mini App hosting
+## 8. Mini App hosting
 
 - `tgcloud.jsonc`: `{ "static": { "source": "dist", "spa": true, "immutable": ["/assets/*"] } }`
   (`"static": "dist"` shorthand; `"static": false` removes the site). Served at
@@ -231,45 +275,34 @@ await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Done' })
   backend has no native libraries. WebView specifics: §13.
 - After `push`, users must close and reopen the Mini App (WebView caches the page).
 
-## 8. CLI (`npx tgcloud …`)
+## 9. CLI (`npx tgcloud …`)
 
 | Command | Purpose |
 |---|---|
 | `npm create @tgcloud/bot <dir>` | scaffold + install CLI, optionally link the bot |
 | `init` | scaffold in an existing folder (detects a front-end) |
 | `login` | link project to a bot (interactive, hidden token prompt) |
-| `add handlers/<type>` / `add endpoints/<name>` / `add lib/<x>` | scaffold a module (`add handlers` lists valid names) |
+| `add handlers/<type>` / `add endpoints/<name>` / `add tasks/<name>` / `add lib/<x>` | scaffold a module |
 | `status` / `diff [file]` | local vs snapshot (offline) |
 | `push [files…] [--force]` | deploy changed modules (+ static build) atomically; rejected if someone deployed since last sync |
 | `fetch` / `pull [--force]` / `reset [file]` | sync snapshot / working dir with cloud; discard local changes |
 | `migrate [--yes] [--safe] [--local] [--dry-run]` | apply schema changes |
-| `run <module> '<json5 payload>' [--ctx '<json5>']` | execute a handler/endpoint in the cloud WITHOUT deploying, shows console output |
+| `run <module> '<json5 payload>' [--ctx '<json5>']` | execute a handler/endpoint/task in the cloud WITHOUT deploying, shows console output |
 | `webhook` / `webhook sync [--drop-pending]` | show / repair the managed webhook (`allowed_updates` from handlers) |
+| `tasks` / `tasks sync` | inspect queue / change execution environment |
 | `upgrade [--dry-run]` | migrate a pre-0.2.0 layout into `tgcloud/` |
 | `completion [shell]` | shell completion |
 
 Node.js 18+. `npm create @tgcloud/bot` never overwrites files. `run` executes LOCAL code on
-the platform without deploying; the payload is JSON5 and must be an object (pass saved real
-payloads with `"$(cat msg.json5)"`). Global flags: `--debug` (log HTTP), `--no-pager`.
+the platform without deploying; the payload is JSON5 and must be an object.
 Auth: env `TGCLOUD_TOKEN` (CI; never written to disk; takes priority) or the token saved by
 `login` in `.tgcloud/` (format `app<id>:<secret>`). There is **no logs command**.
 Optimistic concurrency: if the cloud revision moved ahead, `push` is rejected → `fetch`/`pull`;
 `push --force` only deliberately.
 
-Example test run:
-```bash
-npx tgcloud run handlers/message '{ message_id: 1, from: { id: 123, is_bot: false, first_name: "me" }, chat: { id: 123, type: "private" }, text: "/start" }'
-npx tgcloud run endpoints/getProfile '{}' --ctx '{ initData: { user: { id: 1 } } }'
-```
-
 Standard deploy: `push` → `migrate` (if schema changed) → `webhook` (check subscriptions).
 
-Known CLI 0.2.0 bug: `push` can crash AFTER a successful deploy with
-`TypeError [ERR_INVALID_ARG_TYPE] … Received type boolean (false)` in
-`writeSnapshotFile` (server returned `false` for a module). The cloud is fine; repair the
-local snapshot with `npx tgcloud login` (re-sync) or `npx tgcloud pull --force`.
-
-## 9. The user's setup: CLI on a Debian VPS via Docker
+## 10. The user's setup: CLI on a Debian VPS via Docker
 
 The user runs the CLI on their VPS without installing Node on the host, via a
 throwaway container. Use this wrapper in instructions (`tgc npx tgcloud push`):
@@ -302,7 +335,7 @@ tgc() {
   A zip with a root folder unpacks into a nested folder, `push` then sees no changes and
   old code keeps running — this happened repeatedly. Partial zips cause mixed versions.
 
-## 10. Assessing and migrating an existing bot (do this first)
+## 11. Assessing and migrating an existing bot (do this first)
 
 Give a verdict: **fits / fits with changes / does not fit**, with reasons. Blockers:
 1. **Language** — non-JS bots (aiogram, python-telegram-bot, Go…) need a full JS rewrite.
@@ -310,7 +343,7 @@ Give a verdict: **fits / fits with changes / does not fit**, with reasons. Block
    `fetch` to REST APIs. Native processing (images, ffmpeg) can't run on the backend — move
    it to the Mini App (canvas, WebCodecs, §13) or an external service.
 3. **Background work** — timers, polling external APIs, scheduled broadcasts, cron, queues:
-   no scheduler; only button-driven batches (below) or a hybrid with an external worker.
+   use `schedules` + `tasks.enqueue` (or button-driven batches). Hybrid with external worker if needed.
 4. **Secrets** — third-party API keys have no documented storage; never hardcode them
    (modules are in git and deployed). Flag as an open question.
 5. **Data** — Postgres/Redis-specific features, foreign keys, files > 20/50 MB, HTTP
@@ -320,8 +353,8 @@ Give a verdict: **fits / fits with changes / does not fit**, with reasons. Block
 |---|---|
 | polling / own webhook server | platform-managed webhook (`npx tgcloud webhook`) |
 | update-type router | one file per type in `handlers/` |
-| command / callback_data routing | own dispatcher in `lib/` |
-| FSM in memory / Redis | `states` table (user_id PK, state, data json, updated_at) |
+| command / callback_data routing | own dispatcher in `lib/` + `callback_query.js` |
+| FSM in memory / Redis | `kv` (short TTL) or `sessions` table |
 | SQL DB / ORM | `schema.js` + `db`, no FKs |
 | `BOT_TOKEN` env | not needed; `api` is pre-authorised |
 | requests / axios | `fetch` from `sdk` |
@@ -337,39 +370,29 @@ Serverless on prod, `push`, `migrate`, `npx tgcloud webhook` shows **in sync**; 
 commands, buttons, inline mode, 429 handling, and idempotency — updates may be redelivered,
 use upserts / `update_id`; (7) keep the old deployment ready for rollback until stable.
 
-## 10a. Design patterns for this runtime
+## 12. Design patterns for this runtime
 
-**Long work (> a few seconds)** — no background jobs or cron are documented:
+**Interactive commands** — prefer inline keyboards (see §6). Text only for free-form values. Always `/cancel`.
+
+**Long work (> a few seconds)** — use tasks or button-driven batches:
 1. Store the job in a DB table (one row per user/job: progress, lock token, lockedUntil).
 2. Each invocation works within a time budget (≈18–20 s; ~22 s ran fine), saving
    progress after every unit.
 3. Then edit a progress message with an inline **▶️ Continue** button; each press
    (`callback_query`) runs the next batch.
-4. **Lock** with one atomic statement:
-   ```js
-   const rows = await db.update(jobs).set({ lockToken: tok, lockedUntil: now + LOCK_MS })
-     .where(sql`${jobs.userId} = ${uid} AND (${jobs.lockedUntil} IS NULL OR ${jobs.lockedUntil} < ${now})`)
-     .returning()
-   const job = rows[0] || null   // null → someone else is running it
-   ```
-   Lock expiry covers a killed isolate. Release only if the token still matches.
-5. **Idempotent resume**: reconcile with the real external state before continuing
-   (e.g. count stickers already in the target set) — an invocation can die after the
-   side effect but before the progress write, and an API call can succeed while its
-   response is lost. Before a write, store the item ids as `inflight`; on the next run
-   compare with reality. Before retrying a failed call, check whether it already took effect.
+4. **Lock** with one atomic statement. Lock expiry covers a killed isolate. Release only if the token still matches.
+5. **Idempotent resume**: reconcile with the real external state before continuing.
 6. Handle 429 via `e.parameters.retry_after`: stop the batch, tell the user how long to wait.
 7. Answer `answerCallbackQuery` immediately, before the long work.
 8. Cap file uploads per invocation (≤6) — see `Upload: too many files` (§12).
 
-**State** — keep everything in the DB: dialog steps (FSM) in a `sessions` table with
-TTL, throttling/slots/queues as rows. Never rely on module globals beyond caching
-harmless values (like `getMe().username`).
+**State** — keep everything in the DB or `kv`: dialog steps (FSM) in `kv` (TTL) or a `sessions` table.
+Never rely on module globals beyond caching harmless values (like `getMe().username`).
 
 **Porting from Python/aiogram**: full rewrite in JS. Map: routers/filters → `if`s in
-`handlers/message.js`; FSM → sessions table; `FSInputFile` local images → upload once
+`handlers/message.js`; FSM → `kv` or sessions table; `FSInputFile` local images → upload once
 and keep `file_id`s (no filesystem); in-memory lists → tables; `asyncio.sleep`
-loops/broadcasts → batched jobs with Continue; Pillow/native libs → Mini App canvas,
+loops/broadcasts → scheduled tasks or batched jobs with Continue; Pillow/native libs → Mini App canvas,
 vendored pure JS (watch CPU), or an external service via `fetch`.
 
 **Groups**: commands arrive as `/cmd@BotName` — ignore commands addressed to other
@@ -377,7 +400,7 @@ bots; carry the owner id in `callback_data` (`cont:<userId>`) and reject presses
 others. Some user-scoped methods (e.g. `createNewStickerSet`) fail with
 `PEER_ID_INVALID` until the user has started the bot in private — show a hint.
 
-## 11. Stickers and custom emoji — measured (2026-10-28)
+## 13. Stickers and custom emoji — measured (2026-10-28)
 
 Measured on the live Bot API with a `/probe` admin command (method below). Prefer these
 over the docs where they differ; re-measure if Telegram changes behaviour.
@@ -438,7 +461,7 @@ accepted one as the bound and report its text — Telegram doesn't always say "t
 Keep the files Telegram refuses (`rejects` table, `/rejects`, `/reject <id>` sends it back
 as a document) so they can be analysed offline; this is how the complexity limit was found.
 
-## 12. Platform behaviour observed in production
+## 14. Platform behaviour observed in production
 
 - `Upload: too many files` — thrown (not a `BotApiError`) after roughly 10–15 `InputFile`
   uploads in one invocation; the next invocation works. Keep ≤6 uploads per invocation.
@@ -455,7 +478,7 @@ as a document) so they can be analysed offline; this is how the complexity limit
 - `ADMIN_IDS` in `lib/config.js`; when a non-admin calls an admin command, reply with
   their id so a misconfigured id is obvious.
 
-## 13. Mini App in Telegram's WebViews (video/image work)
+## 15. Mini App in Telegram's WebViews (video/image work)
 
 - A `<video>` that is not on screen may not play or advance frames in Telegram's
   WebViews (headless Chromium hides this): don't capture frames by playback
@@ -479,7 +502,7 @@ as a document) so they can be analysed offline; this is how the complexity limit
 - Image downscaling: browser canvas scaling is soft; a JS Lanczos3 in linear light with
   premultiplied alpha + trimming transparent margins gives visibly sharper 100×100 emoji.
 
-## 14. Testing locally
+## 16. Testing locally
 
 There is no local runtime. Two options:
 - `npx tgcloud run …` against the cloud (real DB and Bot API — side effects are real).
@@ -492,33 +515,34 @@ There is no local runtime. Two options:
   file_ids, concurrent presses, `file is too big` above a configured size). Silence the
   bot's own warn/error output per test and print it only for failing tests.
 - Mini App: run `web/` in Playwright Chromium with a mocked `Telegram.WebApp.Serverless.call`
-  and the WebView shims from §13; validate outputs with real tools (`ffprobe`/ffmpeg for
+  and the WebView shims from §15; validate outputs with real tools (`ffprobe`/ffmpeg for
   WEBM incl. alpha, `tgs_check.py` from python-lottie for `.tgs`, Pillow for PNG). For
   `.tgs`, also load/render with rlottie (`pip install rlottie-python`) — the renderer Telegram
-  uses — but it is NOT the server check (see §11 complexity); very complex files render slowly.
+  uses — but it is NOT the server check (see §13 complexity); very complex files render slowly.
 
-## 15. Coding conventions and answer format
+## 17. Coding conventions and answer format
 
 - Thin handlers → logic in `lib/` (`router.js`, `state.js`, `repo/*.js`, integrations).
 - Upsert + `.returning()` instead of select-then-insert; always `await` db and api calls.
-- Log sparingly to the log table (§12); no full update dumps. Keep `AGENTS.md` current.
-- Answers: (1) **verdict / short answer** first; (2) **plan** with exact CLI commands (§9
+- Log sparingly to the log table (§14); no full update dumps. Keep `AGENTS.md` current.
+- Answers: (1) **verdict / short answer** first; (2) **plan** with exact CLI commands (§10
   wrapper); (3) **complete files** for key modules when building, not fragments;
   (4) **pitfalls and open questions** stated explicitly (undocumented features, limits,
   secrets, scheduling).
 
-## 16. Review checklist
+## 18. Review checklist
 
 - [ ] Only `sdk`, `sdk/db` and relative `.js` imports; nothing outside `tgcloud/`.
-- [ ] Every DB call awaited; no `.references()`/`foreignKey()`.
+- [ ] Every DB call awaited; no `.references()` / `foreignKey()`.
 - [ ] Schema change → `migrate` in the deploy steps; drops via `.deprecated()`.
+- [ ] Interactive slash commands use inline keyboards; text only for custom values; `/cancel` clears dialog; `callback_query` answered promptly.
 - [ ] No long loops/sleeps in one invocation; progress persisted; resume idempotent; lock in place.
 - [ ] ≤6 file uploads per invocation; 5xx treated as transient.
-- [ ] `BotApiError` handled by `.code`/`.description`; 429 respected.
+- [ ] `BotApiError` handled by `.code` / `.description`; 429 respected.
 - [ ] `answerCallbackQuery` called promptly.
 - [ ] HTML/Markdown user content escaped.
 - [ ] Handlers/endpoints wrapped; errors and Telegram rejections land in the log table.
-- [ ] Custom emoji within §11 limits (PNG 128 KiB, WEBM/TGS 64 KiB; `.tgs` ≤ 500 points per
+- [ ] Custom emoji within §13 limits (PNG 128 KiB, WEBM/TGS 64 KiB; `.tgs` ≤ 500 points per
       contour, ≤ 2300 contours, ≤ 9000 points).
 - [ ] No secrets in code; CLI token never exposed.
 - [ ] Handler files exist only for update types actually needed (they define the webhook subscriptions).
